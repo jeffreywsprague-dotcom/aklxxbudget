@@ -4,7 +4,7 @@ const { getLeagueStore } = require('./lib/blobStore');
 // includes the text (useful when the full stored name isn't known). Default is an
 // exact match on the cleaned-up name. Repeating an already-applied removal is harmless.
 const REMOVALS = [
-  { owner: 'Marc', name: 'Justice Hill', match: 'dedupe' },
+  { owner: 'Jeff', name: 'Jack Bech' },
 ];
 
 function normalize(s) {
