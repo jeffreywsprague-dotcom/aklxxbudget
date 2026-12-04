@@ -1,70 +1,89 @@
+// One-off cleanup tool.  Visit /api/fix?key=YOUR_KEY after deploying.
+// Edit the REMOVALS list, redeploy, then visit the link once.
+//
+//   { owner, name }                      -> removes that player (exact name match) from that owner only
+//   { owner, name, match: 'contains' }   -> removes any entry on that owner containing the text
+//   { owner, name, match: 'dedupe' }     -> keeps the best copy, removes the extras
+
 const { getLeagueStore } = require('./lib/blobStore');
 
-// match: 'contains' removes any entry on that owner's roster whose cleaned-up name
-// includes the text (useful when the full stored name isn't known). Default is an
-// exact match on the cleaned-up name. Repeating an already-applied removal is harmless.
 const REMOVALS = [
-  { owner: 'Jeff', name: 'Jack Bech' },
+  { owner: 'Marc', name: 'Dohnte Meyers' },
+  { owner: 'Marc', name: 'Xavier Worthy' },
 ];
 
+const HEADERS = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' };
+
 function normalize(s) {
-  return s.replace(/\([^)]*\)/g, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+  return String(s || '')
+    .replace(/\([^)]*\)/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
 }
 
-exports.handler = async function (event) {
-  const headers = {
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'application/json',
-  };
+exports.handler = async (event) => {
   try {
-    const params = event.queryStringParameters || {};
-    if (!params.key || params.key !== process.env.BOOKMARKLET_KEY) {
-      return { statusCode: 401, headers, body: JSON.stringify({ error: 'Unauthorized' }) };
+    const key = (event.queryStringParameters || {}).key;
+    if (!process.env.BOOKMARKLET_KEY || key !== process.env.BOOKMARKLET_KEY) {
+      return { statusCode: 401, headers: HEADERS, body: JSON.stringify({ error: 'bad key' }) };
     }
 
     const store = getLeagueStore();
     const data = await store.get('current', { type: 'json' });
-    if (!data) {
-      return { statusCode: 200, headers, body: JSON.stringify({ error: 'No league data found.' }) };
+    if (!data || !data.rosters) {
+      return { statusCode: 500, headers: HEADERS, body: JSON.stringify({ error: 'no league data found' }) };
     }
 
     const results = [];
     for (const r of REMOVALS) {
       const roster = data.rosters[r.owner];
       if (!roster) {
-        results.push({ ...r, status: 'owner not found' });
+        results.push({ owner: r.owner, name: r.name, status: 'owner not found' });
         continue;
       }
       const target = normalize(r.name);
+      const removedNames = [];
+
       if (r.match === 'dedupe') {
-        // Keep ONE copy (preferring the one with a Yahoo ID and a team tag, which is
-        // the scraped entry with the real price) and remove only the extras.
         const copies = roster.filter((p) => normalize(p.name) === target);
         if (copies.length <= 1) {
-          results.push({ ...r, status: 'no duplicates found', count: copies.length });
+          results.push({ owner: r.owner, name: r.name, status: 'no duplicates', removedNames });
           continue;
         }
-        const score = (p) => (p.yid ? 2 : 0) + (/\(.*\)/.test(p.name) ? 1 : 0);
-        const keep = copies.reduce((best, p) => (score(p) > score(best) ? p : best), copies[0]);
+        const score = (p) => (p.yid ? 2 : 0) + (/\(.+-.+\)/.test(p.name) ? 1 : 0);
+        copies.sort((a, b) => score(b) - score(a));
+        const keep = copies[0];
         data.rosters[r.owner] = roster.filter((p) => normalize(p.name) !== target || p === keep);
-        results.push({ ...r, status: 'deduped', removed: copies.length - 1, kept: keep.name + ' $' + keep.cost });
-        continue;
-      }
-      const isMatch = (p) =>
-        r.match === 'contains' ? normalize(p.name).includes(target) : normalize(p.name) === target;
-      const removed = roster.filter(isMatch);
-      data.rosters[r.owner] = roster.filter((p) => !isMatch(p));
-      if (removed.length === 0) {
-        results.push({ ...r, status: 'not found on roster' });
+        copies.slice(1).forEach((p) => removedNames.push(p.name));
       } else {
-        results.push({ ...r, status: 'removed', count: removed.length, removedNames: removed.map((p) => p.name) });
+        const matches = (p) =>
+          r.match === 'contains'
+            ? normalize(p.name).includes(target)
+            : normalize(p.name) === target;
+        data.rosters[r.owner] = roster.filter((p) => {
+          if (matches(p)) { removedNames.push(p.name + ' ($' + p.cost + ')'); return false; }
+          return true;
+        });
       }
+      results.push({
+        owner: r.owner,
+        name: r.name,
+        status: removedNames.length ? 'removed' : 'not found (already gone)',
+        removedNames,
+      });
     }
 
     await store.setJSON('current', data);
 
-    return { statusCode: 200, headers, body: JSON.stringify({ ok: true, results }, null, 2) };
-  } catch (err) {
-    return { statusCode: 200, headers, body: JSON.stringify({ ok: false, message: err.message, stack: err.stack }) };
+    const totals = {};
+    for (const o of Object.keys(data.rosters)) {
+      totals[o] = {
+        count: data.rosters[o].length,
+        spent: data.rosters[o].reduce((s, p) => s + (Number(p.cost) || 0), 0),
+      };
+    }
+    return { statusCode: 200, headers: HEADERS, body: JSON.stringify({ ok: true, results, totals }, null, 2) };
+  } catch (e) {
+    return { statusCode: 500, headers: HEADERS, body: JSON.stringify({ crashed: true, message: e.message, stack: e.stack }) };
   }
 };
